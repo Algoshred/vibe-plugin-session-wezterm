@@ -200,8 +200,63 @@ const PROVIDER_NAME = "session-wezterm";
 const STORAGE_NAMESPACE = "session-wezterm";
 const STORAGE_KEY_SESSIONS = "sessions";
 const STORAGE_KEY_TERMINALS = "terminals";
+const TTYD_HOST = "127.0.0.1";
 const TTYD_BASE_PORT = 7881;
 const TTYD_PORT_RANGE = 200;
+
+const WILDCARD_BIND_HOSTS = new Set(["", "0.0.0.0", "::", "[::]", "*"]);
+
+function validateTtydCredential(credential: string): string {
+  if (/[\s\r\n\0]/.test(credential)) {
+    throw new Error(
+      "ttyd credential must not contain whitespace or control characters",
+    );
+  }
+  const sep = credential.indexOf(":");
+  if (sep <= 0 || sep === credential.length - 1) {
+    throw new Error("ttyd credential must be formatted as username:password");
+  }
+  return credential;
+}
+
+/**
+ * Build hardened ttyd argv bound explicitly to loopback (`-i 127.0.0.1`).
+ * Rejects wildcard bind hosts and attaches `-c user:pass` when a credential
+ * is configured explicitly or via `VIBE_TTYD_CREDENTIAL`.
+ */
+export function buildTtydArgs(
+  ttydCmd: string,
+  port: number,
+  targetArgs: readonly string[],
+  options?: { host?: string; credential?: string },
+): string[] {
+  const host = (options?.host ?? TTYD_HOST).trim();
+  if (WILDCARD_BIND_HOSTS.has(host)) {
+    throw new Error(`Refusing to bind ttyd to wildcard host "${host}"`);
+  }
+  const args: string[] = [ttydCmd, "-i", host];
+  const credential = options?.credential ?? process.env.VIBE_TTYD_CREDENTIAL;
+  if (credential && credential.length > 0) {
+    args.push("-c", validateTtydCredential(credential));
+  }
+  args.push(
+    "-t",
+    "fontSize=14",
+    "-t",
+    `theme={"background":"#1e1e1e","foreground":"#cccccc"}`,
+    "-t",
+    "macOptionClickForcesSelection=true",
+    "-t",
+    "rightClickSelectsWord=true",
+    "-t",
+    "scrollback=10000",
+    "--writable",
+    "--port",
+    String(port),
+    ...targetArgs,
+  );
+  return args;
+}
 
 /**
  * Official ttyd release assets per platform. The provider downloads the
@@ -539,7 +594,7 @@ interface PersistedTerminalEntry {
   port: number;
 }
 
-class WeztermSessionProvider implements SessionProvider {
+export class WeztermSessionProvider implements SessionProvider {
   readonly name = PROVIDER_NAME;
 
   /** Logger — bound to plugin source; no-op until init() supplies host logger. */
@@ -987,7 +1042,7 @@ class WeztermSessionProvider implements SessionProvider {
     const session = await this.requireSession(sessionId);
     const paneId = this.requirePaneId(session);
 
-    this.log.debug("Sending command", { sessionId, command });
+    this.log.debug("Sending command", { sessionId, length: command.length });
     try {
       weztermCliExec([
         "send-text",
@@ -1013,7 +1068,7 @@ class WeztermSessionProvider implements SessionProvider {
     const session = await this.requireSession(sessionId);
     const paneId = this.requirePaneId(session);
 
-    this.log.debug("Sending keys", { sessionId, keys });
+    this.log.debug("Sending keys", { sessionId, length: keys.length });
     try {
       weztermCliExec([
         "send-text",
@@ -1234,48 +1289,18 @@ class WeztermSessionProvider implements SessionProvider {
     const ttydCmd = await ensureTtydBinary(this.log);
     let child: ReturnType<typeof Bun.spawn>;
     try {
-      child = Bun.spawn(
-        [
-          ttydCmd,
-          "-t",
-          "fontSize=14",
-          "-t",
-          `theme={"background":"#1e1e1e","foreground":"#cccccc"}`,
-          // Selection / copy ergonomics — kept in sync with the tmux + zellij
-          // providers and the SSH remote-terminal route. Full-screen TUI apps
-          // turn on mouse reporting which otherwise eats a drag, leaving
-          // nothing selected for ttyd's built-in copy-on-select to copy
-          // (BOFF-2856). ttyd already copies on selection via
-          // document.execCommand('copy'); there is no `copyOnSelect` option.
-          //   macOptionClickForcesSelection — Option+drag forces a native
-          //     selection even under apps with mouse reporting on.
-          //   rightClickSelectsWord — right-click selects a word so the
-          //     browser context-menu copy has something to grab.
-          //   scrollback — generous local scrollback buffer.
-          "-t",
-          "macOptionClickForcesSelection=true",
-          "-t",
-          "rightClickSelectsWord=true",
-          "-t",
-          "scrollback=10000",
-          "--writable",
-          "--port",
-          String(assignedPort),
-          shell,
-        ],
-        {
-          stdout: "ignore",
-          // Pipe stderr so a ttyd that exits on launch (port already bound,
-          // missing mux target, bad binary) is DIAGNOSABLE instead of being
-          // stored with a soon-dead PID that only surfaces downstream as the
-          // opaque "Terminal not running for this session". Drained (capped)
-          // below so the pipe never blocks a long-lived ttyd.
-          stderr: "pipe",
-          stdin: "ignore",
-          cwd,
-          env: ttydEnv as Record<string, string>,
-        },
-      );
+      child = Bun.spawn(buildTtydArgs(ttydCmd, assignedPort, [shell]), {
+        stdout: "ignore",
+        // Pipe stderr so a ttyd that exits on launch (port already bound,
+        // missing mux target, bad binary) is DIAGNOSABLE instead of being
+        // stored with a soon-dead PID that only surfaces downstream as the
+        // opaque "Terminal not running for this session". Drained (capped)
+        // below so the pipe never blocks a long-lived ttyd.
+        stderr: "pipe",
+        stdin: "ignore",
+        cwd,
+        env: ttydEnv as Record<string, string>,
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (/ENOENT|no such file|not found|uv_spawn/i.test(message)) {
