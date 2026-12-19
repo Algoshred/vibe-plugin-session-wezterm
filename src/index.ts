@@ -40,6 +40,11 @@ import {
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 import { TelemetryEmitter } from "@vibecontrols/plugin-sdk/telemetry";
 import { ProviderRegistry } from "@vibecontrols/plugin-sdk/providers";
+import {
+  buildPosixEnvWrapperArgs,
+  sanitizeSessionEnvironment,
+  writeSelfUnlinkingEnvFile,
+} from "./env-security.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -480,25 +485,6 @@ function normalizeWindowsCommand(command: string[]): string[] {
   ];
 }
 
-function buildEnvAssignmentCommand(
-  key: string,
-  value: string,
-  shell?: string,
-): string {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-    throw new Error(`Invalid environment variable name: ${key}`);
-  }
-  if (!isWindows()) {
-    return `export ${key}='${value.replace(/'/g, "'\\''")}'\n`;
-  }
-
-  const shellName = (shell ?? "").toLowerCase();
-  if (shellName.includes("powershell") || shellName.includes("pwsh")) {
-    return `$env:${key} = '${value.replace(/'/g, "''")}'\r\n`;
-  }
-  return `set "${key}=${value.replace(/"/g, '""')}"\r\n`;
-}
-
 type BunSpawnSyncResult = ReturnType<typeof Bun.spawnSync> & {
   signalCode?: string | null;
 };
@@ -521,11 +507,17 @@ function formatWeztermFailure(
 /**
  * Execute a wezterm command and return its stdout. Throws on non-zero exit.
  */
-function weztermExec(args: string[]): string {
+function weztermExec(
+  args: string[],
+  extraEnv?: Record<string, string>,
+): string {
   const result = Bun.spawnSync([resolveWeztermTool("wezterm"), ...args], {
     stdout: "pipe",
     stderr: "pipe",
     timeout: 10_000,
+    ...(extraEnv
+      ? { env: { ...process.env, ...extraEnv } as Record<string, string> }
+      : {}),
   }) as BunSpawnSyncResult;
   if (result.exitCode !== 0) {
     throw new Error(formatWeztermFailure(args, result));
@@ -553,8 +545,11 @@ function weztermExecSilent(args: string[]): boolean {
 /**
  * Execute a `wezterm cli` subcommand and return stdout. Throws on non-zero exit.
  */
-function weztermCliExec(args: string[]): string {
-  return weztermExec(["cli", ...args]);
+function weztermCliExec(
+  args: string[],
+  extraEnv?: Record<string, string>,
+): string {
+  return weztermExec(["cli", ...args], extraEnv);
 }
 
 /**
@@ -609,6 +604,12 @@ export class WeztermSessionProvider implements SessionProvider {
 
   /** In-memory map of ttyd port assignments keyed by session ID. */
   private ttydPorts: Map<string, number> = new Map();
+
+  /**
+   * In-memory-only sanitized environment per session.
+   * Never persisted to disk, logged, or returned in session metadata/responses.
+   */
+  private sessionEnvs: Map<string, Record<string, string>> = new Map();
 
   // -----------------------------------------------------------------------
   // Lifecycle
@@ -665,6 +666,7 @@ export class WeztermSessionProvider implements SessionProvider {
       await this.persistTerminals();
       this.ttydPids.clear();
       this.ttydPorts.clear();
+      this.sessionEnvs.clear();
       return;
     }
 
@@ -674,6 +676,7 @@ export class WeztermSessionProvider implements SessionProvider {
       stopPromises.push(this.stopTerminal(sessionId));
     }
     await Promise.allSettled(stopPromises);
+    this.sessionEnvs.clear();
     try {
       await this.terminalsStore?.delete();
     } catch {
@@ -760,6 +763,7 @@ export class WeztermSessionProvider implements SessionProvider {
 
     this.ttydPids.clear();
     this.ttydPorts.clear();
+    this.sessionEnvs.clear();
 
     this.log.info("WeztermSessionProvider nuke complete", { reaped });
     return reaped;
@@ -770,6 +774,8 @@ export class WeztermSessionProvider implements SessionProvider {
   // -----------------------------------------------------------------------
 
   async create(config: SessionConfig): Promise<SessionInfo> {
+    const sanitizedEnv = sanitizeSessionEnvironment(config.environment);
+
     // Attach-or-create on explicit externalName (workspace name).
     if (config.externalName) {
       const target = config.externalName;
@@ -785,7 +791,11 @@ export class WeztermSessionProvider implements SessionProvider {
         this.log.info("create(): attaching to existing wezterm workspace", {
           target,
         });
-        return this.adopt(target, config.name);
+        const adopted = await this.adopt(target, config.name);
+        if (sanitizedEnv) {
+          this.sessionEnvs.set(adopted.id, sanitizedEnv);
+        }
+        return adopted;
       }
       throw new Error(
         `No wezterm workspace named "${target}" — drop externalName to create a new one`,
@@ -794,6 +804,10 @@ export class WeztermSessionProvider implements SessionProvider {
     const id = config.id || generateId();
     const workspaceName = `vibe-${id.substring(0, 8)}`;
     const now = nowISO();
+
+    if (sanitizedEnv) {
+      this.sessionEnvs.set(id, sanitizedEnv);
+    }
 
     this.log.info("Creating wezterm session", {
       id,
@@ -813,8 +827,21 @@ export class WeztermSessionProvider implements SessionProvider {
       args.push("--cwd", config.workingDirectory);
     }
 
-    // If a shell is specified, use it as the program to run
-    if (config.shell) {
+    // Inject environment securely: on POSIX mux daemons, source & immediately
+    // unlink a 0600 temp env file before exec'ing the shell (zero argv leak,
+    // zero send-text echo/injection). Always pass OS env on the child process
+    // as well (and on startTerminal's ttyd process).
+    const envBundle =
+      sanitizedEnv && !isWindows()
+        ? writeSelfUnlinkingEnvFile(sanitizedEnv)
+        : null;
+    if (envBundle) {
+      args.push(
+        "--",
+        ...buildPosixEnvWrapperArgs(envBundle.filePath, config.shell),
+      );
+    } else if (config.shell) {
+      // If a shell is specified, use it as the program to run
       args.push("--", config.shell);
     }
 
@@ -822,7 +849,8 @@ export class WeztermSessionProvider implements SessionProvider {
     let createError: string | undefined;
     try {
       // wezterm cli spawn returns the pane_id of the created pane
-      const paneIdStr = weztermCliExec(args);
+      const paneIdStr = weztermCliExec(args, sanitizedEnv);
+      envBundle?.scheduleFallbackCleanup();
       paneId = parseInt(paneIdStr.trim(), 10);
       if (isNaN(paneId)) {
         throw new Error(
@@ -842,6 +870,7 @@ export class WeztermSessionProvider implements SessionProvider {
       await sleep(100);
       const recovered = this.findPaneInWorkspace(workspaceName);
       if (recovered) {
+        envBundle?.scheduleFallbackCleanup();
         paneId = recovered.pane_id;
         this.log.warn("Recovered wezterm pane after spawn reported failure", {
           id,
@@ -849,26 +878,9 @@ export class WeztermSessionProvider implements SessionProvider {
           paneId,
           createError,
         });
+      } else {
+        envBundle?.cleanup();
       }
-    }
-
-    // Apply environment variables by sending shell-native assignment commands.
-    // WezTerm has no post-spawn set-environment hook, so this mirrors tmux by
-    // injecting commands into the pane after creation.
-    if (paneId !== null && config.environment) {
-      for (const [key, value] of Object.entries(config.environment)) {
-        const assignment = buildEnvAssignmentCommand(key, value, config.shell);
-        weztermCliExecSilent([
-          "send-text",
-          "--pane-id",
-          String(paneId),
-          "--no-paste",
-          "--",
-          assignment,
-        ]);
-      }
-      // Small delay for environment to settle
-      await sleep(100);
     }
 
     // If an initial command is given, send it
@@ -969,6 +981,7 @@ export class WeztermSessionProvider implements SessionProvider {
   }
 
   async terminate(sessionId: string): Promise<void> {
+    this.sessionEnvs.delete(sessionId);
     const session = await this.getInfo(sessionId);
     if (!session) {
       this.log.warn("Terminate called for unknown session", { sessionId });
@@ -1283,6 +1296,13 @@ export class WeztermSessionProvider implements SessionProvider {
     for (const vars of Object.values(otherProviderVars)) {
       for (const v of vars) {
         if (v in ttydEnv) delete ttydEnv[v];
+      }
+    }
+
+    const sessionEnv = this.sessionEnvs.get(sessionId);
+    if (sessionEnv) {
+      for (const [k, v] of Object.entries(sessionEnv)) {
+        ttydEnv[k] = v;
       }
     }
 
